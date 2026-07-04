@@ -1,0 +1,380 @@
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+enum UserRole {
+  OWNER
+  ADMIN
+  MEMBER
+}
+
+enum JobType {
+  IMMEDIATE
+  DELAYED
+  SCHEDULED
+  RECURRING_TEMPLATE
+}
+
+enum JobStatus {
+  QUEUED
+  SCHEDULED
+  CLAIMED
+  RUNNING
+  COMPLETED
+  FAILED
+  DEAD_LETTER
+  BLOCKED
+}
+
+enum ExecutionStatus {
+  RUNNING
+  COMPLETED
+  FAILED
+}
+
+enum WorkerStatus {
+  REGISTERING
+  ACTIVE
+  DRAINING
+  OFFLINE
+}
+
+enum RetryStrategy {
+  FIXED
+  LINEAR
+  EXPONENTIAL
+}
+
+enum ScheduledJobStatus {
+  PENDING
+  TRIGGERED
+  MISSED
+}
+
+enum LogLevel {
+  INFO
+  WARN
+  ERROR
+}
+
+model User {
+  id                  String               @id @default(uuid()) @db.Uuid
+  email               String               @unique
+  passwordHash        String
+  firstName           String
+  lastName            String
+  createdAt           DateTime             @default(now())
+  updatedAt           DateTime             @updatedAt
+  failedLoginAttempts Int                  @default(0)
+  lockoutUntil        DateTime?
+  organizations       Organization[]
+  organizationMembers OrganizationMember[]
+  sessions            UserSession[]
+}
+
+model Organization {
+  id          String               @id @default(uuid()) @db.Uuid
+  name        String
+  ownerId     String               @db.Uuid
+  owner       User                 @relation(fields: [ownerId], references: [id], onDelete: Cascade)
+  createdAt   DateTime             @default(now())
+  updatedAt   DateTime             @updatedAt
+  projects    Project[]
+  members     OrganizationMember[]
+}
+
+model OrganizationMember {
+  id             String       @id @default(uuid()) @db.Uuid
+  organizationId String       @db.Uuid
+  organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  userId         String       @db.Uuid
+  user           User         @relation(fields: [userId], references: [id], onDelete: Cascade)
+  role           UserRole     @default(MEMBER)
+  createdAt      DateTime     @default(now())
+  updatedAt      DateTime     @updatedAt
+
+  @@unique([organizationId, userId])
+}
+
+model Project {
+  id             String       @id @default(uuid()) @db.Uuid
+  name           String
+  organizationId String       @db.Uuid
+  organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  createdAt      DateTime     @default(now())
+  updatedAt      DateTime     @updatedAt
+  queues         Queue[]
+
+  @@unique([organizationId, name])
+}
+
+model Queue {
+  id                     String        @id @default(uuid()) @db.Uuid
+  name                   String
+  projectId              String        @db.Uuid
+  project                Project       @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  concurrencyLimit       Int           @default(5)
+  isPaused               Boolean       @default(false)
+  visibilityTimeoutMs    Int           @default(30000)
+  defaultJobTimeoutMs    Int           @default(60000)
+  rateLimit              Int?
+  retryPolicyId          String?       @db.Uuid
+  retryPolicy            RetryPolicy?  @relation(fields: [retryPolicyId], references: [id], onDelete: SetNull)
+  createdAt              DateTime      @default(now())
+  updatedAt              DateTime      @updatedAt
+  jobs                   Job[]
+  metrics                QueueMetric[]
+  workers                Worker[]      @relation("WorkerQueues")
+
+  @@unique([projectId, name])
+}
+
+model RetryPolicy {
+  id            String        @id @default(uuid()) @db.Uuid
+  name          String        @unique
+  strategy      RetryStrategy @default(FIXED)
+  maxRetries    Int           @default(3)
+  delayMs       Int           @default(1000)
+  backoffFactor Int           @default(2)
+  jitterEnabled Boolean       @default(true)
+  maxDelayMs    Int           @default(60000)
+  createdAt     DateTime      @default(now())
+  updatedAt     DateTime      @updatedAt
+  queues        Queue[]
+  jobs          Job[]
+}
+
+model Job {
+  id               String            @id @default(uuid()) @db.Uuid
+  name             String
+  type             JobType
+  status           JobStatus         @default(QUEUED)
+  payload          Json              @default("{}")
+  priority         Int               @default(0)
+  queueId          String            @db.Uuid
+  queue            Queue             @relation(fields: [queueId], references: [id], onDelete: Cascade)
+  
+  workerId         String?           @db.Uuid
+  worker           Worker?           @relation(fields: [workerId], references: [id], onDelete: SetNull)
+  retryPolicyId    String?           @db.Uuid
+  retryPolicy      RetryPolicy?      @relation(fields: [retryPolicyId], references: [id], onDelete: SetNull)
+  
+  claimedAt           DateTime?
+  startedAt           DateTime?
+  completedAt         DateTime?
+  timeoutAt           DateTime?
+  /// Execution lease deadline. Updated on every in-execution heartbeat.
+  /// If NOW() > heartbeatTimeoutAt and the job is CLAIMED/RUNNING, the
+  /// Recovery Engine treats it as orphaned and re-queues it.
+  heartbeatTimeoutAt  DateTime?
+  nextRetryAt         DateTime?
+  retryCount          Int               @default(0)
+  maxRetries          Int               @default(3)
+  lastError           String?
+  idempotencyKey      String?           @unique
+  
+  scheduledAt         DateTime          @default(now())
+  parentJobId         String?           @db.Uuid
+  rootJobId           String?           @db.Uuid
+  createdAt           DateTime          @default(now())
+  updatedAt           DateTime          @updatedAt
+  
+  parent              Job?              @relation("JobWorkflow", fields: [parentJobId], references: [id], onDelete: SetNull)
+  children            Job[]             @relation("JobWorkflow")
+  rootJob             Job?              @relation("JobRoot", fields: [rootJobId], references: [id], onDelete: SetNull)
+  descendants         Job[]             @relation("JobRoot")
+  
+  executions          JobExecution[]
+  scheduledJobs       ScheduledJob[]
+  retryHistories      RetryHistory[]
+  jobLogs             JobLog[]
+  deadLetterQueues    DeadLetterQueue[]
+
+  @@index([status, scheduledAt])
+  @@index([queueId, priority(sort: Desc), createdAt(sort: Asc)])
+  @@index([parentJobId, rootJobId])
+  @@index([workerId, status])
+  @@index([nextRetryAt])
+  @@index([heartbeatTimeoutAt])
+}
+
+model JobExecution {
+  id                 String            @id @default(uuid()) @db.Uuid
+  jobId              String            @db.Uuid
+  job                Job               @relation(fields: [jobId], references: [id], onDelete: Cascade)
+  workerId           String?           @db.Uuid
+  worker             Worker?           @relation(fields: [workerId], references: [id], onDelete: SetNull)
+  attempt            Int
+  status             ExecutionStatus
+  claimedAt          DateTime?
+  startedAt          DateTime          @default(now())
+  finishedAt         DateTime?
+  heartbeatTimeoutAt DateTime?
+  executionTimeMs    Int?
+  errorStack         String?
+  createdAt          DateTime          @default(now())
+  updatedAt          DateTime          @updatedAt
+  jobLogs            JobLog[]
+  deadLetterQueues   DeadLetterQueue[]
+
+  @@index([jobId])
+  @@index([workerId, status])
+  @@index([startedAt])
+  @@index([jobId, attempt])
+}
+
+model Worker {
+  id               String            @id @default(uuid()) @db.Uuid
+  hostname         String
+  status           WorkerStatus      @default(REGISTERING)
+  lastHeartbeat    DateTime          @default(now())
+  leaseExpiresAt   DateTime?
+  ipAddress        String?
+  processId        Int
+  version          String?
+  createdAt        DateTime          @default(now())
+  updatedAt        DateTime          @updatedAt
+  jobExecutions    JobExecution[]
+  heartbeats       WorkerHeartbeat[]
+  jobs             Job[]
+  retryHistories   RetryHistory[]
+  deadLetterQueues DeadLetterQueue[]
+  queues           Queue[]           @relation("WorkerQueues")
+
+  @@unique([hostname, processId])
+}
+
+/// WorkerHeartbeat records are retained for a configurable period (e.g. 7–30 days)
+/// and are periodically archived or deleted by a scheduled maintenance cleanup job.
+model WorkerHeartbeat {
+  id              String   @id @default(uuid()) @db.Uuid
+  workerId        String   @db.Uuid
+  worker          Worker   @relation(fields: [workerId], references: [id], onDelete: Cascade)
+  heartbeatTime   DateTime @default(now())
+  cpuUsage        Float    @default(0.0)
+  memoryUsage     Float    @default(0.0)
+  activeJobsCount Int      @default(0)
+  uptimeSeconds   Int      @default(0)
+  queueLag        Int      @default(0)
+  createdAt       DateTime @default(now())
+
+  @@index([workerId, heartbeatTime(sort: Desc)])
+}
+
+model ScheduledJob {
+  id                  String             @id @default(uuid()) @db.Uuid
+  jobId               String             @db.Uuid
+  job                 Job                @relation(fields: [jobId], references: [id], onDelete: Cascade)
+  scheduledTime       DateTime
+  actualTriggeredTime DateTime?
+  status              ScheduledJobStatus @default(PENDING)
+  cronExpression      String?
+  timezone            String             @default("UTC")
+  nextExecution       DateTime?
+  lastExecution       DateTime?
+  enabled             Boolean            @default(true)
+  createdAt           DateTime           @default(now())
+  updatedAt           DateTime           @updatedAt
+
+  @@index([status, scheduledTime])
+  @@index([nextExecution])
+  @@index([enabled, nextExecution])
+}
+
+model RetryHistory {
+  id                 String    @id @default(uuid()) @db.Uuid
+  jobId              String    @db.Uuid
+  job                Job       @relation(fields: [jobId], references: [id], onDelete: Cascade)
+  workerId           String?   @db.Uuid
+  worker             Worker?   @relation(fields: [workerId], references: [id], onDelete: SetNull)
+  attempt            Int
+  retryDelay         Int
+  retryReason        String?
+  scheduledRetryTime DateTime
+  actualRetryTime    DateTime?
+  createdAt          DateTime  @default(now())
+  updatedAt          DateTime  @updatedAt
+
+  @@index([jobId])
+  @@index([workerId])
+  @@index([scheduledRetryTime])
+  @@index([jobId, attempt])
+}
+
+model JobLog {
+  id          String        @id @default(uuid()) @db.Uuid
+  jobId       String        @db.Uuid
+  job         Job           @relation(fields: [jobId], references: [id], onDelete: Cascade)
+  executionId String?       @db.Uuid
+  execution   JobExecution? @relation(fields: [executionId], references: [id], onDelete: SetNull)
+  level       LogLevel      @default(INFO)
+  message     String
+  createdAt   DateTime      @default(now())
+
+  @@index([jobId, createdAt(sort: Desc)])
+  @@index([level])
+}
+
+model DeadLetterQueue {
+  id          String        @id @default(uuid()) @db.Uuid
+  jobId       String        @db.Uuid
+  job         Job           @relation(fields: [jobId], references: [id], onDelete: Cascade)
+  executionId String?       @db.Uuid
+  execution   JobExecution? @relation(fields: [executionId], references: [id], onDelete: SetNull)
+  workerId    String?       @db.Uuid
+  worker      Worker?       @relation(fields: [workerId], references: [id], onDelete: SetNull)
+  attempt     Int           @default(0)
+  reason      String
+  createdAt   DateTime      @default(now())
+  updatedAt   DateTime      @updatedAt
+}
+
+/// QueueMetric models capture historical system performance over time as time-series snapshots.
+/// - snapshotTime: Represents the specific collection bucket time-slice (e.g. every 60 seconds).
+/// - createdAt: Tracks the transaction time when the metric was persisted to PostgreSQL database.
+model QueueMetric {
+  id                     String   @id @default(uuid()) @db.Uuid
+  queueId                String   @db.Uuid
+  queue                  Queue    @relation(fields: [queueId], references: [id], onDelete: Cascade)
+  pendingJobs            Int      @default(0)
+  runningJobs            Int      @default(0)
+  completedJobs          Int      @default(0)
+  failedJobs             Int      @default(0)
+  deadLetterCount        Int      @default(0)
+  queueLength            Int      @default(0)
+  averageWaitTimeMs      Float    @default(0.0)
+  averageExecutionTimeMs Float    @default(0.0)
+  throughput             Float    @default(0.0)
+  retryRate              Float    @default(0.0)
+  failureRate            Float    @default(0.0)
+  successRate            Float    @default(0.0)
+  p95WaitTimeMs          Float    @default(0.0)
+  p99WaitTimeMs          Float    @default(0.0)
+  p95ExecutionTimeMs     Float    @default(0.0)
+  p99ExecutionTimeMs     Float    @default(0.0)
+  snapshotTime           DateTime @default(now())
+  createdAt              DateTime @default(now())
+  updatedAt              DateTime @updatedAt
+
+  @@unique([queueId, snapshotTime])
+  @@index([snapshotTime])
+}
+
+model UserSession {
+  id                 String    @id @default(uuid()) @db.Uuid
+  userId             String    @db.Uuid
+  user               User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  hashedRefreshToken String    @unique
+  tokenFamilyId      String    @db.Uuid
+  deviceInfo         String?
+  ipAddress          String?
+  expiresAt          DateTime
+  revokedAt          DateTime?
+  createdAt          DateTime  @default(now())
+  updatedAt          DateTime  @updatedAt
+}

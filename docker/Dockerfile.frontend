@@ -1,0 +1,14 @@
+FROM node:20-alpine AS builder
+WORKDIR /app
+COPY package*.json ./
+COPY tsconfig.base.json ./
+COPY apps/frontend ./apps/frontend
+COPY packages/shared ./packages/shared
+RUN npm ci
+RUN npm run build -w packages/shared
+RUN npm run build -w apps/frontend
+
+FROM nginx:stable-alpine
+COPY --from=builder /app/apps/frontend/dist /usr/share/nginx/html
+EXPOSE 80
+CMD ["nginx", "-g", "daemon off;"]

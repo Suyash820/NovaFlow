@@ -1,0 +1,45 @@
+version: '3.8'
+
+services:
+  postgres_primary:
+    image: postgres:15-alpine
+    container_name: novaflow_postgres_primary
+    environment:
+      POSTGRES_USER: novaflow_user
+      POSTGRES_PASSWORD: novaflow_password
+      POSTGRES_DB: novaflow_db
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_primary_data:/var/lib/postgresql/data
+    networks:
+      - novaflow_network
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U novaflow_user -d novaflow_db"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  redis:
+    image: redis:7-alpine
+    container_name: novaflow_redis
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data
+    networks:
+      - novaflow_network
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+networks:
+  novaflow_network:
+    name: novaflow_network
+    driver: bridge
+
+volumes:
+  postgres_primary_data:
+  redis_data:
